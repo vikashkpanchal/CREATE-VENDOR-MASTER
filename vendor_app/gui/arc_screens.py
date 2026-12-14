@@ -1,7 +1,7 @@
 """The two ARC & FO record screens, built on RecordsScreen.
 
     ARC Records  Table 1 - ARC data (ME3L export), one row per contract item
-    FO Records   Table 2 - framework & contract tracking, one row per FO item
+    FO Records   Table 2 - framework & contract tracking, one row per FO
 
 Both get the same treatment the other masters have - search, unlimited
 import, Excel-like paste, in-place editing, export and a change log - so
@@ -254,13 +254,18 @@ class ArcRecordsScreen(_ArcScreenBase):
 
 
 class FoRecordsScreen(_ArcScreenBase):
-    """Table 2: framework & contract tracking, one row per frame order item."""
+    """Table 2: framework & contract tracking, one row per frame order.
+
+    The FO number is unique here: it alone identifies a row, so pasting or
+    importing an FO already on file updates that row - only the columns given
+    change - and never adds a second one.
+    """
 
     TITLE = "FO Records"
     SUBTITLE = ("Table 2 - framework & contract tracking, shown exactly as the "
-                "file arrives: one row per frame order item, in the report's own "
-                "column order. Contract No., Contract Value and the contract "
-                "validity dates map from Table 1.")
+                "file arrives: one row per FO - the FO number is unique - in the "
+                "report's own column order. Contract No., Contract Value and the "
+                "contract validity dates map from Table 1.")
     DOUBLE_CLICK_EDITS = False
     IMPORT_LABEL = "Import FO Data..."
     KEY_FIELDS = FO_KEY_FIELDS
@@ -270,8 +275,9 @@ class FoRecordsScreen(_ArcScreenBase):
     paste_keys = tuple(FO_KEYS)
     paste_labels = FO_LABELS
     paste_note = ("Paste frame order rows copied from the tracking report. "
-                  "Frame Numbers and Item identify the row; Contract No. ties it "
-                  "back to its purchasing document.")
+                  "Frame Numbers identifies the row: an FO already on file is "
+                  "updated, never duplicated - so to change an FO, paste its "
+                  "Frame Numbers and only the columns that change.")
 
     def __init__(self, master, store, on_data_changed=None):
         self.store = store
@@ -324,7 +330,7 @@ class FoRecordsScreen(_ArcScreenBase):
         secondary_button(parent, "Edit Row", self._edit_selected, width=110).pack(
             side="left", padx=(0, 8)
         )
-        secondary_button(parent, "+ Add Item", self._add, width=120).pack(side="left")
+        secondary_button(parent, "+ Add FO", self._add, width=110).pack(side="left")
 
     def _edit_selected(self):
         record = self._selected_record()

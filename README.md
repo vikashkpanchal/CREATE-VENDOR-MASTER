@@ -384,14 +384,14 @@ granularity, exactly as the reports produce them:
 
 ```
 Table 1  ARC data (ME3L export)     one row per ITEM of a purchasing document
-Table 2  Framework & contract       one row per ITEM of a frame order
+Table 2  Framework & contract       one row per FRAME ORDER - the FO number is unique
          tracking
 
 Purchasing Document  (the contract - the key everything is filed against)
  |  header facts repeat on every item: vendor, validity, target value, release
  +-- Item                  Table 1: what the contract covers
- +-- Frame Number (FO)     Table 2: an order placed against the contract
-      +-- Item             Table 2: what that order released
+ +-- Frame Number (FO)     Table 2: an order placed against the contract,
+                           one row each - Item is an ordinary column
 ```
 
 - **The header value is read once, never summed.** Target Val. (Header)
@@ -424,8 +424,25 @@ Purchasing Document  (the contract - the key everything is filed against)
   contract or a frame order; they are always added after the input set, never
   interleaved into it. The grids have the same search, unlimited import,
   Excel-like paste, in-place editing and export as every other master, and a
-  row is keyed on its document and item (or frame number and item), so
-  re-importing the same export updates those rows instead of doubling them.
+  row is keyed on its document and item (an ARC) or on its **FO number
+  alone** (an FO), so re-importing the same export updates those rows
+  instead of doubling them.
+- **The FO number is unique.** The FO master holds one row per frame order.
+  Any row that names an FO already on file - an import, a paste, Import All
+  Data - updates that FO, whatever its Item column says or leaves blank. To
+  change an FO, give its **Frame Numbers and only the columns that change**:
+  Contract No. and everything else are taken from the row on file, and a
+  blank cell never wipes a stored value. **+ Add FO** with a number already
+  on file asks whether to update that FO instead of adding a second row.
+
+  An earlier build keyed an FO on its number *and* Item, so an update pasted
+  without the Item was stored as a second row of the same FO. Those are
+  merged automatically the first time this version opens: rows of one FO
+  fold together in the order they were stored, later filled-in cells
+  winning (the later row was the update), and blanks never overwriting. The
+  FO file is first copied aside as `fo_master_before_fo_merge_<date>.csv` in
+  the `data` folder, and each merge is written to the change log with the
+  values it replaced.
 - **The join is on the number, not on the text.** A contract number is what
   ties the two files together, and the two files do not always write it
   identically: the same document arrives as `4600001201` from one export and

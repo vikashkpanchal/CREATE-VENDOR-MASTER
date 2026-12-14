@@ -1,4 +1,4 @@
-"""Full-record modals for one contract item and one frame order item.
+"""Full-record modals for one contract item and one frame order.
 
 Both follow the vendor dialog's shape: the action bar is reserved at the
 bottom before the scrolling body, so Save can never be pushed off-screen on
@@ -15,7 +15,7 @@ import customtkinter as ctk
 from tkinter import messagebox
 
 from vendor_app.config import (
-    ARC_DATE_FIELDS, ARC_KEYS, ARC_LABELS, FO_DATE_FIELDS, FO_KEYS, FO_LABELS,
+    ARC_DATE_FIELDS, ARC_KEYS, ARC_LABELS, FO_DATE_FIELDS, FO_KEY_FIELDS, FO_KEYS, FO_LABELS,
     RELEASE_INDICATORS, RELEASE_STATUS_LEVELS,
     describe_release_indicator, describe_release_status,
 )
@@ -36,6 +36,10 @@ def _choices(mapping):
 
 def _code_of(choice):
     return "" if not choice or choice == NOT_STATED else choice.split(" - ", 1)[0]
+
+
+class _Cancelled(Exception):
+    """The person said no to a question persist() asked; nothing is saved."""
 
 
 class _RecordDialog(ctk.CTkToplevel):
@@ -190,6 +194,8 @@ class _RecordDialog(ctk.CTkToplevel):
                 raw[key] = self.record.get(key, "")
         try:
             result = self.persist(raw)
+        except _Cancelled:
+            return
         except ValidationError as exc:
             messagebox.showerror("Validation Error", str(exc), parent=self)
             return
@@ -257,18 +263,18 @@ class ArcDialog(_RecordDialog):
 
 
 class FoDialog(_RecordDialog):
-    """One row of Table 2: an item of a frame order."""
+    """One row of Table 2: a frame order. The FO number is unique."""
 
     KEYS = FO_KEYS
     LABELS = FO_LABELS
-    KEY_FIELDS = ("frame_numbers", "item")
+    KEY_FIELDS = FO_KEY_FIELDS
     DATE_FIELDS = FO_DATE_FIELDS
-    TITLE_NEW = "Add Frame Order Item"
-    TITLE_EDIT = "Edit Frame Order Item"
-    HINT = ("A frame order is placed against one contract, so Contract No. is "
-            "required - it maps from Table 1's Purchasing Document. Contract "
-            "Value and the contract validity dates map across too and repeat on "
-            "every row; Released, Actual and Opening Value belong to this item.")
+    TITLE_NEW = "Add Frame Order"
+    TITLE_EDIT = "Edit Frame Order"
+    HINT = ("Frame Numbers is unique - one row per FO. A frame order is placed "
+            "against one contract, so Contract No. is required - it maps from "
+            "Table 1's Purchasing Document. Contract Value and the contract "
+            "validity dates map across too.")
     SECTIONS = (
         ("FRAME ORDER", ["frame_numbers", "item", "serial_no", "plant",
                          "frame_pur_group"]),
@@ -302,7 +308,23 @@ class FoDialog(_RecordDialog):
         return "\n".join(lines)
 
     def persist(self, raw):
+        # Adding an FO whose number is already on file would merge into that
+        # FO's row. That is right for an import, but in this window it is
+        # more likely a typo or a duplicate, so it is asked rather than done.
+        if self.is_new and normalize(raw.get("frame_numbers", "")):
+            existing = self.store.fos.find((raw.get("frame_numbers", ""),))
+            if existing is not None:
+                if not messagebox.askyesno(
+                    "FO Already Exists",
+                    f"FO {existing.get('frame_numbers', '')} is already in the FO "
+                    f"master (contract {existing.get('contract_no', '') or 'not set'}).\n\n"
+                    "The FO number is unique, so a second row cannot be added. "
+                    "Update the existing FO with the values you filled in? "
+                    "Blank fields keep what is stored.",
+                    parent=self,
+                ):
+                    raise _Cancelled()
         return self.store.upsert_fo(raw)
 
     def title_of(self, raw):
-        return f"Frame order {raw.get('frame_numbers', '')} item {raw.get('item', '')}".strip()
+        return f"Frame order {raw.get('frame_numbers', '')}".strip()

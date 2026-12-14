@@ -739,7 +739,11 @@ FO_LABELS = {
     "opening_value": "Opening Value",
 }
 
-FO_KEY_FIELDS = ("frame_numbers", "item")
+# The FO number is unique in the FO master: one row per frame order. It alone
+# identifies a row, so an update that names an FO already on file - from an
+# import, a paste, or Import All Data - lands on that FO's row whatever its
+# Item column says (or leaves blank), and never creates a second one.
+FO_KEY_FIELDS = ("frame_numbers",)
 
 # Repeated from the contract on every row of every frame order under it.
 FO_HEADER_KEYS = [

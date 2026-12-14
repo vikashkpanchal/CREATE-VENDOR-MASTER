@@ -25,6 +25,7 @@ out of step with the rows it came from.
 
 import os
 import re
+import shutil
 import threading
 from collections import OrderedDict
 from datetime import date, datetime
@@ -251,9 +252,10 @@ def validate_fo(raw: dict) -> dict:
 class _Table:
     """One CSV-backed list of dicts, keyed on one or more columns.
 
-    Both tables are line-item level, so the key is composite: a document
-    plus its item, a frame number plus its item. Re-importing the same
-    export therefore updates the same rows instead of doubling them.
+    A contract row is a line item, keyed on its document plus its item; a
+    frame order row is keyed on its FO number alone, because the FO number
+    is unique in the FO master. Re-importing the same export therefore
+    updates the same rows instead of doubling them.
     """
 
     def __init__(self, path, keys, key_fields, validator, legacy=None, legacy_fn=None,
@@ -363,6 +365,7 @@ class ArcStore:
         self.fos = _Table(FO_FILE if fo_path is None else fo_path,
                           FO_KEYS, FO_KEY_FIELDS, validate_fo, FO_LEGACY_COLUMNS,
                           on_change=self._invalidate)
+        self.merge_duplicate_fos()
 
     @staticmethod
     def _legacy_vendor(record, row):
@@ -376,6 +379,77 @@ class ArcStore:
         combined = " ".join(part for part in (code, name) if part)
         if combined:
             record["vendor_supplying_plant"] = combined
+
+    # ------------------------------------------------ one row per FO --
+    def merge_duplicate_fos(self):
+        """Fold every FO number stored more than once into a single row.
+
+        The FO number is unique in the FO master. An earlier build keyed a
+        row on FO number AND Item, so an update pasted with only the columns
+        being changed - Item left blank, or written differently - was stored
+        as a second row of the same FO. This puts each one back together.
+
+        Rows are merged in the order they were stored, each later row laying
+        its filled-in cells over the earlier ones: the later row is the
+        update, so its values win, and a blank cell never wipes a value. The
+        FO file is copied aside before anything changes, and every merge is
+        written to the change log with the values it replaced.
+
+        Returns the number of FO numbers that were merged (0 when there were
+        none, which is every run after the first).
+        """
+        with self._lock:
+            groups = OrderedDict()
+            for record in self.fos.records:
+                key = self.fos.key_of(record)
+                if not any(key):
+                    groups.setdefault(("", id(record)), []).append(record)
+                else:
+                    groups.setdefault(key, []).append(record)
+            duplicates = {k: rows for k, rows in groups.items() if len(rows) > 1}
+            if not duplicates:
+                return 0
+
+            self._backup_fo_file()
+            merged_rows, logs = [], []
+            for key, rows in groups.items():
+                if len(rows) == 1:
+                    merged_rows.append(rows[0])
+                    continue
+                base = dict(rows[0])
+                changes = []
+                for later in rows[1:]:
+                    for field in self.fos.keys:
+                        if field in self.fos.key_fields:
+                            continue            # same FO, however it was written
+                        value = normalize(later.get(field, ""))
+                        if value and value != base.get(field, ""):
+                            if base.get(field, ""):
+                                changes.append(f"{FO_LABELS[field]}: "
+                                               f"'{base[field]}' -> '{value}'")
+                            base[field] = value
+                merged_rows.append(base)
+                detail = (f"{len(rows)} rows of the same FO merged into one "
+                          "(the FO number is unique)")
+                if changes:
+                    detail += " - " + "; ".join(changes)
+                logs.append((base.get("contract_no", ""),
+                             f"FO {base.get('frame_numbers', '')}", detail))
+            self.fos.records = merged_rows
+            self.fos.save()
+        for document, reference, detail in logs:
+            self._log(document, reference, "Merged", detail)
+        return len(duplicates)
+
+    def _backup_fo_file(self):
+        """Copy the FO file aside, untouched, before a merge rewrites it."""
+        if not os.path.exists(self.fos.path):
+            return None
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base, ext = os.path.splitext(self.fos.path)
+        target = f"{base}_before_fo_merge_{stamp}{ext or '.csv'}"
+        shutil.copy2(self.fos.path, target)
+        return target
 
     # ----------------------------------------------------------- vendors --
     @staticmethod
@@ -649,11 +723,23 @@ class ArcStore:
 
         Same cell-level merge rule as the other masters: a blank incoming
         cell never overwrites what is already stored.
+
+        The row on file is found BEFORE the incoming row is validated, and
+        the two are merged first. An update only needs the row's key and the
+        columns that are changing: an FO number plus a new Opening Value is
+        a complete update, rather than being refused for a missing Contract
+        No. that is already on file - or, worse, stored as a second row.
         """
-        cleaned = table.validate(raw)
+        probe = _clean(raw, table.keys)
         with self._lock:
-            existing = table.find(table.key_of(cleaned))
+            existing = table.find(table.key_of(probe))
             if existing is not None:
+                candidate = dict(existing)
+                # The key stays as stored: "5300004411.0" from a numeric
+                # column is the same FO, not a reason to re-spell it.
+                candidate.update({k: v for k, v in probe.items()
+                                  if v and k not in table.key_fields})
+                cleaned = table.validate(candidate)
                 changes = [
                     f"{labels[k]}: '{existing.get(k, '')}' -> '{cleaned[k]}'"
                     for k in table.keys
@@ -665,6 +751,7 @@ class ArcStore:
                 target, result = existing, "updated"
                 details = "; ".join(changes)
             else:
+                cleaned = table.validate(raw)
                 table.records.append(cleaned)
                 target, result = cleaned, "added"
                 details = f"New {level} created"
@@ -692,9 +779,9 @@ class ArcStore:
 
     def upsert_fo(self, raw):
         return self._upsert(
-            self.fos, raw, "frame order item",
+            self.fos, raw, "frame order",
             lambda r: r.get("contract_no", ""),
-            lambda r: f"{r.get('frame_numbers', '')} item {r.get('item', '')}".strip(),
+            lambda r: f"FO {r.get('frame_numbers', '')}".strip(),
             FO_LABELS,
         )
 
@@ -730,8 +817,7 @@ class ArcStore:
     def update_fo_field(self, row_id, key, value):
         return self._update(self.fos, row_id, key, value, FO_LABELS,
                             lambda r: r.get("contract_no", ""),
-                            lambda r: f"{r.get('frame_numbers', '')} "
-                                      f"item {r.get('item', '')}".strip())
+                            lambda r: f"FO {r.get('frame_numbers', '')}".strip())
 
     def _update(self, table, row_id, key, value, labels, document_of, reference_of):
         if key in table.key_fields:
@@ -919,7 +1005,7 @@ class ArcStore:
             self.fos.save()
         self._log(
             record.get("contract_no", ""),
-            f"{record.get('frame_numbers', '')} item {record.get('item', '')}".strip(),
-            "Deleted", "Frame order item deleted",
+            f"FO {record.get('frame_numbers', '')}".strip(),
+            "Deleted", "Frame order deleted",
         )
         return True
