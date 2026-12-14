@@ -45,6 +45,16 @@ class RecordsScreen(ctk.CTkFrame):
 
     DOUBLE_CLICK_EDITS = True
 
+    # Screens that set this get a "Multiple Delete" button: it puts a tick-box
+    # column in front of the grid, so rows can be ticked one by one (or all at
+    # once from the header box) and deleted together.
+    MULTI_DELETE = False
+    CHECK_GRID_HINT = (
+        "Multiple delete: click the boxes to tick the rows to delete  •  the header "
+        "box ticks every row shown  •  Space ticks the selected rows  •  "
+        "only rows visible under the current search are deleted"
+    )
+
     # What the strip under the toolbar tells the user the grid does. Screens
     # that open a record dialog on double-click override it.
     GRID_HINT = (
@@ -69,6 +79,7 @@ class RecordsScreen(ctk.CTkFrame):
         self._sort_key = None
         self._sort_desc = False
         self._rows = {}
+        self._check_mode = False
         self._build()
         self.refresh()
 
@@ -162,9 +173,9 @@ class RecordsScreen(ctk.CTkFrame):
 
         right_actions = ctk.CTkFrame(toolbar, fg_color="transparent")
         right_actions.grid(row=0, column=1, sticky="e", padx=(12, 0))
-        danger_button(right_actions, "Delete Selected", self.delete_selected, width=150).pack(
-            side="left", padx=(8, 0)
-        )
+        self._delete_area = ctk.CTkFrame(right_actions, fg_color="transparent")
+        self._delete_area.pack(side="left", padx=(8, 0))
+        self._build_delete_area()
         self.extra_actions(right_actions)
         self._wrap_toolbar(toolbar, search_block, right_actions)
 
@@ -245,6 +256,28 @@ class RecordsScreen(ctk.CTkFrame):
 
         toolbar.bind("<Configure>", place, add="+")
 
+    def _build_delete_area(self):
+        """The delete buttons, which change with the multiple-delete mode."""
+        for child in self._delete_area.winfo_children():
+            child.destroy()
+        self._delete_checked_btn = None
+        if self._check_mode:
+            self._delete_checked_btn = danger_button(
+                self._delete_area, "Delete Checked (0)", self.delete_checked, width=170,
+            )
+            self._delete_checked_btn.pack(side="left", padx=(0, 8))
+            secondary_button(
+                self._delete_area, "Cancel", self.exit_multi_delete, width=90,
+            ).pack(side="left", padx=(0, 8))
+            return
+        danger_button(
+            self._delete_area, "Delete Selected", self.delete_selected, width=150,
+        ).pack(side="left", padx=(0, 8))
+        if self.MULTI_DELETE:
+            secondary_button(
+                self._delete_area, "Multiple Delete", self.enter_multi_delete, width=140,
+            ).pack(side="left", padx=(0, 8))
+
     def _build_table(self):
         self.table = EditableTable(
             self._grid_wrap, self.columns, self.headers, self.widths,
@@ -252,6 +285,7 @@ class RecordsScreen(ctk.CTkFrame):
             double_click_edits=self.DOUBLE_CLICK_EDITS,
             on_double_click=self.on_row_double_click,
             is_row_locked=self.is_row_locked,
+            checkable=self._check_mode, on_check_change=self._on_check_change,
         )
         self.table.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
         self.table.set_row_height(self._row_height_pixels())
@@ -310,6 +344,9 @@ class RecordsScreen(ctk.CTkFrame):
             )
             self._rows[row_id] = record
         self.table.set_headings(self._sort_key, self._sort_desc)
+        self.table.refresh_check_header()
+        if self._check_mode:
+            self._on_check_change(len(self.table.checked_ids()))
         self.count_pill.configure(
             text=f"  {len(records):,} record{'s' if len(records) != 1 else ''}  "
         )
@@ -411,6 +448,76 @@ class RecordsScreen(ctk.CTkFrame):
         if self.on_data_changed:
             self.on_data_changed()
         notify(self, f"{removed} record(s) deleted.", kind="error")
+
+    # ---------------------------------------------------- multiple delete --
+    def enter_multi_delete(self):
+        self._set_check_mode(True)
+
+    def exit_multi_delete(self):
+        self._set_check_mode(False)
+
+    def _set_check_mode(self, on):
+        if self._check_mode == on:
+            return
+        self._check_mode = on
+        # The Treeview's columns are fixed when it is made, so the tick-box
+        # column comes and goes with a rebuilt grid.
+        self.table.destroy()
+        self._build_table()
+        self._build_delete_area()
+        self._hint.configure(text=self.CHECK_GRID_HINT if on else self.GRID_HINT)
+        self.refresh()
+
+    def _on_check_change(self, count):
+        if self._delete_checked_btn is not None:
+            self._delete_checked_btn.configure(text=f"Delete Checked ({count:,})")
+
+    def delete_checked(self):
+        ids = self.table.checked_ids()
+        if not ids:
+            messagebox.showinfo(
+                "Tick Rows First",
+                "Tick the box in front of each row you want to delete,\n"
+                "or tick the header box to select every row shown.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Delete Records",
+            f"Permanently delete {len(ids):,} checked record(s)?\n\nThis cannot be undone.",
+        ):
+            return
+
+        records = [self._rows.get(row_id) for row_id in ids]
+
+        def work(report):
+            removed = 0
+            for done, record in enumerate(records, start=1):
+                if self.delete_record(record):
+                    removed += 1
+                if done % 25 == 0 or done == len(records):
+                    report(done, len(records))
+            return removed
+
+        def done(removed, error):
+            self.exit_multi_delete()
+            self.refresh()
+            if self.on_data_changed:
+                self.on_data_changed()
+            if error is not None:
+                messagebox.showerror("Delete Failed", f"Could not delete every record:\n{error}")
+                return
+            notify(self, f"{removed:,} record(s) deleted.", kind="error")
+
+        if len(records) <= 50:
+            try:
+                done(work(lambda *a, **k: None), None)
+            except Exception as exc:
+                done(0, exc)
+            return
+        run_with_loading(
+            self, "Deleting records", work, on_done=done,
+            subtitle=f"Deleting {len(records):,} record(s)...",
+        )
 
     def export_all(self):
         records = self.fetch(self.search_var.get())

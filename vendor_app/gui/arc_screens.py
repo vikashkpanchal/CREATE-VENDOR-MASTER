@@ -267,6 +267,7 @@ class FoRecordsScreen(_ArcScreenBase):
                 "report's own column order. Contract No., Contract Value and the "
                 "contract validity dates map from Table 1.")
     DOUBLE_CLICK_EDITS = False
+    MULTI_DELETE = True
     IMPORT_LABEL = "Import FO Data..."
     KEY_FIELDS = FO_KEY_FIELDS
     TABLE_ATTR = "fos"

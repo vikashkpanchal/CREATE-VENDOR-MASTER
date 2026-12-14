@@ -35,11 +35,21 @@ class EditableTable(tk.Frame):
     `on_edit`      called (row_id, column_key, new_value) -> str|None.
                    Return an error message to reject the edit, None to accept.
     `on_sort`      called (column_key) when a header is clicked
+    `checkable`    adds a tick-box column in front of the data, for picking
+                   rows to act on (e.g. multiple delete). Click a box to tick
+                   or untick its row, the header box to tick every row shown,
+                   or press Space to toggle the selected rows.
+    `on_check_change` called (ticked_count) whenever the ticks change
     """
+
+    CHECK_COLUMN = "__check"
+    CHECKED = "\u2611"      # ballot box with check
+    UNCHECKED = "\u2610"    # ballot box
 
     def __init__(self, master, columns, headers, widths, editable=None,
                  on_edit=None, on_sort=None, on_double_click=None, height=None,
-                 double_click_edits=True, is_row_locked=None):
+                 double_click_edits=True, is_row_locked=None,
+                 checkable=False, on_check_change=None):
         super().__init__(master, bg=theme.BG_CARD, highlightthickness=1,
                          highlightbackground=theme.BORDER_SOFT)
         apply_dark_treeview_style()
@@ -58,6 +68,10 @@ class EditableTable(tk.Frame):
         # (used for de-mobbed equipment, whose records are closed).
         self.is_row_locked = is_row_locked
 
+        self.checkable = checkable
+        self.on_check_change = on_check_change
+        self._checked = set()
+
         self._editor = None
         self._active = None        # (row_id, column_key) of the outlined cell
         self._status_tags = {}
@@ -71,12 +85,19 @@ class EditableTable(tk.Frame):
         body.grid_columnconfigure(0, weight=1)
 
         self.row_height = ROW_HEIGHT
-        kwargs = {"columns": self.columns, "show": "headings",
+        tree_columns = ([self.CHECK_COLUMN] if checkable else []) + self.columns
+        kwargs = {"columns": tree_columns, "show": "headings",
                   "style": row_height_style(self.row_height)}
         if height is not None:
             kwargs["height"] = height
         self.tree = ttk.Treeview(body, **kwargs)
         self.tree.grid(row=0, column=0, sticky="nsew")
+
+        if checkable:
+            self.tree.heading(self.CHECK_COLUMN, text=self.UNCHECKED, anchor="center",
+                              command=self.toggle_all)
+            self.tree.column(self.CHECK_COLUMN, width=44, minwidth=44,
+                             anchor="center", stretch=False)
 
         for key in self.columns:
             heading = {"text": headers.get(key, key), "anchor": "center"}
@@ -143,6 +164,8 @@ class EditableTable(tk.Frame):
         self.tree.bind("<Control-c>", self._on_copy)
         self.tree.bind("<Control-C>", self._on_copy)
         self.tree.bind("<Return>", self._on_return)
+        if self.checkable:
+            self.tree.bind("<space>", self._on_space)
         self.tree.bind("<F2>", self._on_return)
         self.tree.bind("<Motion>", self._on_motion)
         self.tree.bind("<Leave>", self._on_leave)
@@ -174,7 +197,18 @@ class EditableTable(tk.Frame):
         self.menu.add_separator()
         self.menu.add_command(label="Edit cell", command=self._edit_active)
 
+    def _is_check_click(self, event):
+        return (self.checkable
+                and self.tree.identify_region(event.x, event.y) == "cell"
+                and self.tree.identify_column(event.x) == "#1")
+
     def _on_click(self, event):
+        if self._is_check_click(event):
+            self._cancel_edit()
+            row_id = self.tree.identify_row(event.y)
+            if row_id:
+                self.toggle_row(row_id)
+            return "break"
         if self.tree.identify_region(event.x, event.y) != "cell":
             return
         self._cancel_edit()
@@ -185,6 +219,13 @@ class EditableTable(tk.Frame):
             self.after(1, self._place_marker)
 
     def _on_double_click(self, event):
+        # A quick second click on a tick box arrives as a double-click, not a
+        # click - treat it as the toggle it was meant to be.
+        if self._is_check_click(event):
+            row_id = self.tree.identify_row(event.y)
+            if row_id:
+                self.toggle_row(row_id)
+            return "break"
         if self.tree.identify_region(event.x, event.y) != "cell":
             return
         row_id = self.tree.identify_row(event.y)
@@ -250,6 +291,8 @@ class EditableTable(tk.Frame):
             index = int(str(column_ref).lstrip("#")) - 1
         except (TypeError, ValueError):
             return None
+        if self.checkable:
+            index -= 1          # the tick-box column is not a data column
         if 0 <= index < len(self.columns):
             return self.columns[index]
         return None
@@ -313,7 +356,7 @@ class EditableTable(tk.Frame):
         if not self.tree.exists(row_id):
             self._cell_marker.place_forget()
             return
-        bbox = self.tree.bbox(row_id, self.columns.index(column_key))
+        bbox = self.tree.bbox(row_id, column_key)
         if not bbox:                      # scrolled out of view
             self._cell_marker.place_forget()
             return
@@ -340,11 +383,11 @@ class EditableTable(tk.Frame):
                 parent=self.winfo_toplevel(),
             )
             return
-        bbox = self.tree.bbox(row_id, self.columns.index(column_key))
+        bbox = self.tree.bbox(row_id, column_key)
         if not bbox:
             self.tree.see(row_id)
             self.update_idletasks()
-            bbox = self.tree.bbox(row_id, self.columns.index(column_key))
+            bbox = self.tree.bbox(row_id, column_key)
             if not bbox:
                 return
 
@@ -477,12 +520,74 @@ class EditableTable(tk.Frame):
 
     def add_row(self, index, values, iid=None, status=None):
         tags = row_tags(index, status)
+        if self.checkable:
+            ticked = iid is not None and str(iid) in self._checked
+            values = [self.CHECKED if ticked else self.UNCHECKED] + list(values)
         row_id = self.tree.insert("", "end", iid=iid, values=values, tags=tags)
         self._status_tags[row_id] = tags
         return row_id
 
     def selected_ids(self):
         return list(self.tree.selection())
+
+    # ------------------------------------------------------------ ticks --
+    def checked_ids(self):
+        """Ticked rows that are on screen now, in grid order. A row ticked and
+        then filtered out by the search is not included - only what can be
+        seen is ever acted on."""
+        return [row for row in self.tree.get_children() if row in self._checked]
+
+    def _on_space(self, event=None):
+        rows = self.tree.selection() or ([self._active[0]] if self._active else [])
+        rows = [r for r in rows if self.tree.exists(r)]
+        if rows:
+            # One press ticks them all, unless they are all ticked already.
+            tick = not all(r in self._checked for r in rows)
+            for row_id in rows:
+                self._set_checked(row_id, tick)
+            self._checks_changed()
+        return "break"
+
+    def toggle_row(self, row_id):
+        if not self.checkable or not self.tree.exists(row_id):
+            return
+        self._set_checked(row_id, row_id not in self._checked)
+        self._checks_changed()
+
+    def toggle_all(self):
+        """Header box: tick every row shown, or untick them if all are ticked."""
+        if not self.checkable:
+            return
+        rows = self.tree.get_children()
+        tick = not rows or not all(r in self._checked for r in rows)
+        for row_id in rows:
+            self._set_checked(row_id, tick)
+        self._checks_changed()
+
+    def clear_checks(self):
+        self._checked.clear()
+        for row_id in self.tree.get_children():
+            self.tree.set(row_id, self.CHECK_COLUMN, self.UNCHECKED)
+        self._checks_changed()
+
+    def _set_checked(self, row_id, ticked):
+        if ticked:
+            self._checked.add(row_id)
+        else:
+            self._checked.discard(row_id)
+        self.tree.set(row_id, self.CHECK_COLUMN, self.CHECKED if ticked else self.UNCHECKED)
+
+    def _checks_changed(self):
+        self.refresh_check_header()
+        if self.on_check_change:
+            self.on_check_change(len(self.checked_ids()))
+
+    def refresh_check_header(self):
+        if not self.checkable:
+            return
+        rows = self.tree.get_children()
+        every = bool(rows) and all(r in self._checked for r in rows)
+        self.tree.heading(self.CHECK_COLUMN, text=self.CHECKED if every else self.UNCHECKED)
 
     def set_headings(self, sort_key=None, sort_desc=False):
         for key in self.columns:
